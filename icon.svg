@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#07090c"/>
+  <!-- Camera body -->
+  <rect x="64" y="152" width="384" height="264" rx="28" fill="none" stroke="#2ee6d6" stroke-width="22"/>
+  <!-- Lens outer ring -->
+  <circle cx="256" cy="284" r="90" fill="none" stroke="#2ee6d6" stroke-width="22"/>
+  <!-- Lens inner -->
+  <circle cx="256" cy="284" r="48" fill="none" stroke="#2ee6d6" stroke-width="14"/>
+  <!-- Lens center dot -->
+  <circle cx="256" cy="284" r="14" fill="#2ee6d6"/>
+  <!-- Viewfinder bump -->
+  <path d="M196 152 L216 108 h80 l20 44" fill="none" stroke="#2ee6d6" stroke-width="22" stroke-linejoin="round"/>
+  <!-- Flash indicator -->
+  <circle cx="410" cy="196" r="18" fill="#c026d3"/>
+  <!-- Corner brackets -->
+  <path d="M96 176 v-20 h20" fill="none" stroke="#c026d3" stroke-width="12" stroke-linecap="round"/>
+  <path d="M416 176 v-20 h-20" fill="none" stroke="#c026d3" stroke-width="12" stroke-linecap="round"/>
+</svg>

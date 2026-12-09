@@ -1,0 +1,23 @@
+{
+  "name": "Magic Frame",
+  "short_name": "MagicFrame",
+  "description": "Hand-tracked live filter camera with AI-powered gestures and real-time effects",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#07090c",
+  "theme_color": "#2ee6d6",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": [
+    "photo",
+    "entertainment"
+  ]
+}
