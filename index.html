@@ -193,10 +193,48 @@
     backdrop-filter: blur(18px) saturate(140%);
     -webkit-backdrop-filter: blur(18px) saturate(140%);
     border-radius: var(--radius);
-    padding: 14px 16px 12px;
+    overflow: hidden;
     z-index: 10;
     box-shadow: 0 10px 40px rgba(0,0,0,0.45);
     will-change: transform;  /* GPU compositing layer */
+  }
+
+  .dashboard-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    border: 0;
+    border-radius: var(--radius);
+    background: transparent;
+    color: var(--text);
+    font: 12px var(--font-mono);
+    cursor: pointer;
+  }
+  .dashboard-toggle:hover { background: rgba(255,255,255,.06); }
+  .dashboard-toggle:focus-visible { outline: 2px solid var(--accent-cyan); outline-offset: -3px; }
+  .dashboard-toggle svg { transition: transform 220ms ease; }
+  .dashboard-toggle[aria-expanded="false"] svg { transform: rotate(180deg); }
+  #dashboard-body {
+    display: grid;
+    grid-template-rows: 1fr;
+    opacity: 1;
+    transition: grid-template-rows 240ms ease, opacity 200ms ease;
+  }
+  #panel.collapsed { width: min(96vw, 218px); }
+  #panel.collapsed #dashboard-body { grid-template-rows: 0fr; opacity: 0; }
+  #dashboard-controls { min-height: 0; overflow: hidden; }
+  .dashboard-content {
+    padding: 3px 16px 12px;
+    max-height: calc(100dvh - 88px - env(safe-area-inset-bottom, 0px));
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  body.dashboard-closed #gallery { visibility: hidden; }
+  @media (prefers-reduced-motion: reduce) {
+    #dashboard-body, .dashboard-toggle svg { transition: none; }
   }
 
   .filter-row {
@@ -355,8 +393,8 @@
 
   @media (max-width: 480px) {
     .sliders { grid-template-columns: 1fr 1fr; gap: 6px; }
+    .dashboard-content { padding: 2px 10px 8px; }
     #panel {
-      padding: 10px 10px 8px;
       bottom: 10px;
       bottom: max(10px, env(safe-area-inset-bottom, 10px));
       width: min(98vw, 860px);
@@ -755,7 +793,7 @@
      Portrait Mode
   ============================================================ */
   @media (orientation: portrait) {
-    #panel { width: min(96vw, 480px); bottom: 12px; }
+    #panel { width: min(96vw, 480px); bottom: max(12px, env(safe-area-inset-bottom, 12px)); }
     .sliders { grid-template-columns: 1fr 1fr; }
     #gallery { bottom: 220px; }
   }
@@ -785,7 +823,16 @@
   <button id="retry-btn" type="button">Start camera</button>
 </div>
 
-<div id="panel">
+<section id="panel" aria-label="Camera dashboard">
+  <button class="dashboard-toggle" id="dashboard-toggle" type="button" aria-expanded="true" aria-controls="dashboard-controls">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <path d="m6 9 6 6 6-6" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span id="dashboard-toggle-label">Close menu</span>
+  </button>
+  <div id="dashboard-body">
+    <div id="dashboard-controls">
+      <div class="dashboard-content">
   <div class="filter-row" id="filter-row">
     <div class="filter-pill active" data-filter="thermal">Paparazzi</div>
     <div class="filter-pill" data-filter="neon">Neon Edge</div>
@@ -862,7 +909,10 @@
       <span class="label-text">Options</span>
     </button>
   </div>
-</div>
+      </div>
+    </div>
+  </div>
+</section>
 
 <!-- Settings Side Drawer -->
 <div id="settings-drawer">
@@ -1102,6 +1152,10 @@
   const recordBtn = document.getElementById('record-btn');
   const recordLabel = document.getElementById('record-label');
   const switchBtn = document.getElementById('switch-btn');
+  const panel = document.getElementById('panel');
+  const dashboardToggle = document.getElementById('dashboard-toggle');
+  const dashboardToggleLabel = document.getElementById('dashboard-toggle-label');
+  const dashboardControls = document.getElementById('dashboard-controls');
   const filterRow = document.getElementById('filter-row');
 
   // New DOM references
@@ -1707,6 +1761,16 @@
   }
 
   // Drawer events
+  dashboardToggle.addEventListener('click', () => {
+    const wasOpen = dashboardToggle.getAttribute('aria-expanded') === 'true';
+    dashboardToggle.setAttribute('aria-expanded', String(!wasOpen));
+    dashboardToggleLabel.textContent = wasOpen ? 'Open menu' : 'Close menu';
+    dashboardControls.inert = wasOpen;
+    panel.classList.toggle('collapsed', wasOpen);
+    document.body.classList.toggle('dashboard-closed', wasOpen);
+    if (wasOpen) settingsDrawer.classList.remove('open');
+  });
+
   settingsBtn.addEventListener('click', () => {
     SoundFX.playSwipe();
     settingsDrawer.classList.add('open');
@@ -2070,21 +2134,64 @@
   // Filter implementations
   // ============================================================
 
-  // Map camera luminance to deep red shadows, scarlet midtones and white highlights.
+  const paparazziColors = new Uint8ClampedArray(256 * 3);
+  let paparazziHue;
+  let paparazziThreshold;
+
+  function updatePaparazziColors() {
+    if (paparazziHue === hue && paparazziThreshold === threshold) return;
+    paparazziHue = hue;
+    paparazziThreshold = threshold;
+
+    const stops = [
+      [0, 0.03, 0.55], [0.16, 0.14, 0.80], [0.40, 0.43, 0.94],
+      [0.60, 0.57, 0.86], [0.78, 0.82, 0.42], [1, 1, 0]
+    ];
+    const steps = 5 + Math.round(threshold / 9);
+    const stylization = 1 - threshold / 145;
+    let band = 0;
+
+    for (let value = 0; value < 256; value++) {
+      const tone = value / 255;
+      const step = tone * steps;
+      const position = step % 1;
+      const softenedStep = (Math.floor(step) + position * position * (3 - 2 * position)) / steps;
+      const mapped = tone + (softenedStep - tone) * stylization;
+      while (band < stops.length - 2 && mapped > stops[band + 1][0]) band++;
+      const [start, shadow, muted] = stops[band];
+      const [end, light, saturated] = stops[band + 1];
+      const blend = (mapped - start) / (end - start);
+      paparazziColors.set(hslToRgb(hue + 7 * (1 - mapped),
+        muted + (saturated - muted) * blend, shadow + (light - shadow) * blend), value * 3);
+    }
+  }
+
+  let paparazziLuminance = new Uint8Array(0);
+
   function applyThermalPosterize(w, h) {
-    const levels = Math.max(4, Math.round(4 + threshold / 12));
+    updatePaparazziColors();
     const image = filterCtx.getImageData(0, 0, w, h);
-    const data = image.data;
-    const palette = Array.from({ length: levels }, (_, index) => {
-      const tone = index / (levels - 1);
-      const highlight = Math.max(0, (tone - 0.48) / 0.52);
-      return hslToRgb(hue, 0.96, tone < 0.48 ? 0.03 + tone * 0.95 : 0.49 + highlight * 0.51);
-    });
-    for (let i = 0; i < data.length; i += 4) {
-      const [r, g, b] = palette[Math.round(data[i] * (levels - 1) / 255)];
-      data[i] = r;
-      data[i + 1] = g;
-      data[i + 2] = b;
+    const pixels = image.data;
+    const count = w * h;
+    if (paparazziLuminance.length < count) paparazziLuminance = new Uint8Array(count);
+    for (let i = 0; i < count; i++) paparazziLuminance[i] = pixels[i * 4];
+
+    for (let y = 0; y < h; y++) {
+      const above = y > 0 ? -w : 0;
+      const below = y < h - 1 ? w : 0;
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x;
+        const light = paparazziLuminance[i];
+        const local = (paparazziLuminance[i - (x > 0 ? 1 : 0)] +
+          paparazziLuminance[i + (x < w - 1 ? 1 : 0)] +
+          paparazziLuminance[i + above] + paparazziLuminance[i + below]) * 0.25;
+        const detail = Math.max(-16, Math.min(16, (light - local) * 0.55));
+        const color = Math.max(0, Math.min(255, Math.round(light + detail))) * 3;
+        const offset = i * 4;
+        pixels[offset] = paparazziColors[color];
+        pixels[offset + 1] = paparazziColors[color + 1];
+        pixels[offset + 2] = paparazziColors[color + 2];
+      }
     }
     filterCtx.putImageData(image, 0, 0);
   }
