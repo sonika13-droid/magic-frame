@@ -1482,8 +1482,6 @@
   let countdownInterval = null;
 
   // Offscreen canvases reused every frame to avoid GC churn
-  const cropCanvas = document.createElement('canvas');
-  const cropCtx = cropCanvas.getContext('2d');
   const filterCanvas = document.createElement('canvas');
   const filterCtx = filterCanvas.getContext('2d', { willReadFrequently: true });
 
@@ -1889,8 +1887,6 @@
   let latestSegmentationMask = null;
   const segCanvas = document.createElement('canvas');
   const segCtx = segCanvas.getContext('2d');
-  const maskCanvas = document.createElement('canvas');
-  const maskCtx = maskCanvas.getContext('2d');
 
   try {
     selfieSegmentation = new SelfieSegmentation({
@@ -2185,7 +2181,8 @@
         const local = (paparazziLuminance[i - (x > 0 ? 1 : 0)] +
           paparazziLuminance[i + (x < w - 1 ? 1 : 0)] +
           paparazziLuminance[i + above] + paparazziLuminance[i + below]) * 0.25;
-        const detail = Math.max(-16, Math.min(16, (light - local) * 0.55));
+        const delta = light - local;
+        const detail = Math.sign(delta) * Math.min(16, Math.max(0, Math.abs(delta) - 1.5) * .55);
         const color = Math.max(0, Math.min(255, Math.round(light + detail))) * 3;
         const offset = i * 4;
         pixels[offset] = paparazziColors[color];
@@ -2196,317 +2193,293 @@
     filterCtx.putImageData(image, 0, 0);
   }
 
-  // 2) Neon Edge Detection — Roberts-cross style gradient magnitude
+  const filterSampleCanvas = document.createElement('canvas');
+  const filterSampleCtx = filterSampleCanvas.getContext('2d', { willReadFrequently: true });
+  let filterOutput = null;
+
+  function sampleFilter(w, h, cellSize) {
+    const width = Math.max(1, Math.ceil(w / cellSize));
+    const height = Math.max(1, Math.ceil(h / cellSize));
+    if (filterSampleCanvas.width !== width) filterSampleCanvas.width = width;
+    if (filterSampleCanvas.height !== height) filterSampleCanvas.height = height;
+    filterSampleCtx.clearRect(0, 0, width, height);
+    filterSampleCtx.imageSmoothingQuality = 'high';
+    filterSampleCtx.drawImage(filterCanvas, 0, 0, width, height);
+    const image = filterSampleCtx.getImageData(0, 0, width, height);
+    return { width, height, data: image.data, image };
+  }
+
+  function outputPixels(w, h) {
+    if (filterOutput?.width !== w || filterOutput?.height !== h) filterOutput = filterCtx.createImageData(w, h);
+    return filterOutput;
+  }
+
+  function smoothstep(t) {
+    const x = Math.max(0, Math.min(1, t));
+    return x * x * (3 - 2 * x);
+  }
+
   function applyNeonEdges(w, h) {
-    const src = filterCtx.getImageData(0, 0, w, h);
-    const sdata = src.data;
-    const out = new Uint8ClampedArray(sdata.length);
-    const sensitivity = contrast / 100;
-    const cutoff = (threshold / 100) * 90;
-
-    const [er, eg, eb] = hslToRgb(hue, 1.0, 0.55);
-
+    const input = filterCtx.getImageData(0, 0, w, h).data;
+    const output = outputPixels(w, h);
+    const pixels = output.data;
+    const cutoff = 9 + threshold * .48;
+    const color = hslToRgb(hue, .95, .55);
     for (let y = 0; y < h; y++) {
+      const top = Math.max(0, y - 1) * w;
+      const bottom = Math.min(h - 1, y + 1) * w;
+      const mid = y * w;
       for (let x = 0; x < w; x++) {
-        const i = (y * w + x) * 4;
-        let mag = 0;
-        if (x < w - 1 && y < h - 1) {
-          const i2 = (y * w + (x + 1)) * 4;
-          const i3 = ((y + 1) * w + x) * 4;
-          const gx = sdata[i] - sdata[i2];
-          const gy = sdata[i] - sdata[i3];
-          mag = Math.sqrt(gx * gx + gy * gy) * sensitivity;
+        const left = Math.max(0, x - 1);
+        const right = Math.min(w - 1, x + 1);
+        const i = (mid + x) * 4;
+        const tl = input[(top + left) * 4], tr = input[(top + right) * 4];
+        const bl = input[(bottom + left) * 4], br = input[(bottom + right) * 4];
+        const gx = tr + br - tl - bl + 2 * (input[(mid + right) * 4] - input[(mid + left) * 4]);
+        const gy = bl + br - tl - tr + 2 * (input[(bottom + x) * 4] - input[(top + x) * 4]);
+        const strength = (Math.abs(gx) + Math.abs(gy)) * .125;
+        const glow = smoothstep((strength - cutoff) / 115);
+        const core = glow * glow;
+        const base = 5 + input[i] * .087;
+        for (let channel = 0; channel < 3; channel++) {
+          pixels[i + channel] = base + color[channel] * glow * .82 + (255 - color[channel]) * core * .65;
         }
-        if (mag > cutoff) {
-          const glow = Math.min(1, mag / 180);
-          out[i] = er * glow + 255 * Math.max(0, glow - 0.7);
-          out[i + 1] = eg * glow;
-          out[i + 2] = eb * glow;
-          out[i + 3] = 255;
-        } else {
-          out[i] = 0; out[i + 1] = 0; out[i + 2] = 0; out[i + 3] = 255;
-        }
+        pixels[i + 3] = input[i + 3];
       }
     }
-    filterCtx.putImageData(new ImageData(out, w, h), 0, 0);
+    filterCtx.putImageData(output, 0, 0);
   }
 
-  // 3) High-contrast grayscale
   function applyGrayscaleContrast(w, h) {
-    if (threshold <= 1) return;
-    const imgData = filterCtx.getImageData(0, 0, w, h);
-    const data = imgData.data;
-    const cut = (threshold / 100) * 60;
+    const image = filterCtx.getImageData(0, 0, w, h);
+    const data = image.data;
+    const richness = threshold / 100;
     for (let i = 0; i < data.length; i += 4) {
-      let v = data[i];
-      if (v < 128) v = Math.max(0, v - cut);
-      else v = Math.min(255, v + cut);
-      data[i] = v; data[i + 1] = v; data[i + 2] = v;
+      const light = data[i] / 255;
+      const value = (light + (smoothstep(light) - light) * richness) * 255;
+      data[i] = data[i + 1] = data[i + 2] = value;
     }
-    filterCtx.putImageData(imgData, 0, 0);
+    filterCtx.putImageData(image, 0, 0);
   }
 
-  // 4) ASCII Matrix / Hacker glyph renderer
   function applyAsciiMatrix(w, h) {
-    const fontSize = Math.max(8, Math.round(8 + (threshold / 100) * 16));
-    const imgData = filterCtx.getImageData(0, 0, w, h);
-    const data = imgData.data;
-    
-    // Clear screen to black
-    filterCtx.fillStyle = '#000000';
+    const cell = Math.max(8, Math.round(8 + threshold * .16));
+    const { width, height, data } = sampleFilter(w, h, cell);
+    const glyphs = ' .:-=+*#%@';
+    const [r, g, b] = hslToRgb(hue === 0 ? 132 : hue, .9, .61);
+    filterCtx.save();
+    filterCtx.fillStyle = '#05090a';
     filterCtx.fillRect(0, 0, w, h);
-    
-    filterCtx.font = `bold ${fontSize}px var(--font-mono)`;
+    filterCtx.font = `bold ${cell}px monospace`;
     filterCtx.textAlign = 'center';
     filterCtx.textBaseline = 'middle';
-    
-    const matrixChars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ$#@%&';
-    const [mr, mg, mb] = hslToRgb(hue === 0 ? 120 : hue, 1.0, 0.55);
-    filterCtx.fillStyle = `rgb(${mr}, ${mg}, ${mb})`;
-    
-    for (let y = fontSize / 2; y < h; y += fontSize) {
-      for (let x = fontSize / 2; x < w; x += fontSize) {
-        const pxX = Math.min(w - 1, Math.floor(x));
-        const pxY = Math.min(h - 1, Math.floor(y));
-        const idx = (pxY * w + pxX) * 4;
-        
-        const r = data[idx];
-        const g = data[idx + 1];
-        const b = data[idx + 2];
-        const brightness = 0.299 * r + 0.587 * g + 0.114 * b;
-        
-        if (brightness > 20) {
-          const char = matrixChars[Math.floor(Math.random() * matrixChars.length)];
-          filterCtx.globalAlpha = brightness / 255;
-          filterCtx.fillText(char, x, y);
-        }
+    filterCtx.fillStyle = `rgb(${r},${g},${b})`;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const light = data[(y * width + x) * 4] / 255;
+        const glyph = Math.round(Math.sqrt(light) * (glyphs.length - 1));
+        if (!glyph) continue;
+        filterCtx.globalAlpha = .2 + light * .8;
+        filterCtx.fillText(glyphs[glyph], (x + .5) * w / width, (y + .5) * h / height);
       }
     }
-    filterCtx.globalAlpha = 1.0;
+    filterCtx.restore();
   }
 
-  // 5) VHS Glitch / Chromatic Aberration
   function applyVhsGlitch(w, h) {
-    const shift = Math.max(1, Math.round(1 + (threshold / 100) * 12));
-    const imgData = filterCtx.getImageData(0, 0, w, h);
-    const outData = filterCtx.createImageData(w, h);
-    
-    const s = imgData.data;
-    const d = outData.data;
-    
-    // Add randomized lines jitter
-    const glitchLineY = Math.floor(Math.random() * h);
-    const glitchHeight = Math.floor(Math.random() * 20) + 10;
-    const glitchOffset = Math.floor(Math.random() * 14) - 7;
-    
+    const input = filterCtx.getImageData(0, 0, w, h).data;
+    const output = outputPixels(w, h);
+    const pixels = output.data;
+    const intensity = threshold / 100;
+    const shift = Math.max(1, Math.round((.002 + intensity * .008) * w));
+    const time = performance.now();
+    const phase = time / 330;
+    const trackingLine = Math.floor((time % 2800) / 2800 * h);
     for (let y = 0; y < h; y++) {
-      const isGlitchedRow = (y > glitchLineY && y < glitchLineY + glitchHeight) && (Math.random() < 0.25);
-      const rowOffset = isGlitchedRow ? glitchOffset : 0;
-      
+      const band = Math.abs(y - trackingLine) < Math.max(2, h * .021);
+      const drift = Math.round(Math.sin(y * .033 + phase) * shift * (band ? 1.7 : .32));
+      const gain = y % 4 === 0 ? .83 : .98;
       for (let x = 0; x < w; x++) {
-        const targetX = x + rowOffset;
-        const clampedX = Math.max(0, Math.min(w - 1, targetX));
-        const idx = (y * w + x) * 4;
-        
-        // Red channel shifted left
-        const rx = Math.max(0, clampedX - shift);
-        const ridx = (y * w + rx) * 4;
-        
-        // Blue channel shifted right
-        const bx = Math.min(w - 1, clampedX + shift);
-        const bidx = (y * w + bx) * 4;
-        
-        // Green channel un-shifted
-        const gidx = (y * w + clampedX) * 4;
-        
-        d[idx] = s[ridx];
-        d[idx + 1] = s[gidx + 1];
-        d[idx + 2] = s[bidx + 2];
-        d[idx + 3] = s[idx + 3];
-      }
-    }
-    
-    // Horizontal scanline overlays
-    for (let y = 0; y < h; y += 4) {
-      for (let x = 0; x < w; x++) {
-        const idx = (y * w + x) * 4;
-        d[idx] = Math.max(0, d[idx] - 50);
-        d[idx + 1] = Math.max(0, d[idx + 1] - 50);
-        d[idx + 2] = Math.max(0, d[idx + 2] - 50);
-      }
-    }
-    
-    filterCtx.putImageData(outData, 0, 0);
-  }
-
-  // 6) Retro Pixelate / Mosaic
-  function applyPixelate(w, h) {
-    const pixelSize = Math.max(4, Math.round(4 + (threshold / 100) * 28));
-    
-    const tempCanvas = document.createElement('canvas');
-    tempCanvas.width = Math.max(1, Math.round(w / pixelSize));
-    tempCanvas.height = Math.max(1, Math.round(h / pixelSize));
-    const tempCtx = tempCanvas.getContext('2d');
-    
-    tempCtx.drawImage(filterCanvas, 0, 0, w, h, 0, 0, tempCanvas.width, tempCanvas.height);
-    
-    filterCtx.clearRect(0, 0, w, h);
-    filterCtx.imageSmoothingEnabled = false;
-    filterCtx.drawImage(tempCanvas, 0, 0, tempCanvas.width, tempCanvas.height, 0, 0, w, h);
-    filterCtx.imageSmoothingEnabled = true;
-    
-    // Tint color based on hue slider
-    if (hue > 0) {
-      const imgData = filterCtx.getImageData(0, 0, w, h);
-      const data = imgData.data;
-      for (let i = 0; i < data.length; i += 4) {
-        const r = data[i], g = data[i+1], b = data[i+2];
-        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-        const [tr, tg, tb] = hslToRgb(hue, 0.85, lum * 0.65 + 0.05);
-        data[i] = tr; data[i+1] = tg; data[i+2] = tb;
-      }
-      filterCtx.putImageData(imgData, 0, 0);
-    }
-  }
-
-  // 7) Halftone dot-grid
-  function applyHalftone(w, h) {
-    const dotSpacing = Math.max(4, Math.round(4 + (threshold / 100) * 20));
-    const src = filterCtx.getImageData(0, 0, w, h);
-    const srcData = src.data;
-    filterCtx.fillStyle = '#000';
-    filterCtx.fillRect(0, 0, w, h);
-    for (let row = 0; row * dotSpacing < h; row++) {
-      const y = row * dotSpacing + dotSpacing / 2;
-      const offset = (row % 2) ? dotSpacing / 2 : 0;
-      for (let col = 0; col * dotSpacing < w + dotSpacing; col++) {
-        const x = col * dotSpacing + offset;
-        const px = Math.min(w - 1, Math.max(0, Math.floor(x)));
-        const py = Math.min(h - 1, Math.max(0, Math.floor(y)));
-        const idx = (py * w + px) * 4;
-        const brightness = (srcData[idx] * 0.299 + srcData[idx+1] * 0.587 + srcData[idx+2] * 0.114) / 255;
-        const radius = brightness * dotSpacing * 0.48;
-        if (radius < 0.4) continue;
-        const lum = Math.min(0.85, Math.max(0.12, brightness));
-        const [dr, dg, db] = hslToRgb(hue, 0.9, lum * 0.5 + 0.1);
-        filterCtx.fillStyle = `rgb(${dr},${dg},${db})`;
-        filterCtx.beginPath();
-        filterCtx.arc(x, y, radius, 0, Math.PI * 2);
-        filterCtx.fill();
-      }
-    }
-  }
-
-  // 8) Infrared heatmap palette
-  function applyInfrared(w, h) {
-    const imgData = filterCtx.getImageData(0, 0, w, h);
-    const data = imgData.data;
-    // Palette: deep-blue → cyan → green → yellow → red → white
-    for (let i = 0; i < data.length; i += 4) {
-      const t = (data[i] * 0.299 + data[i+1] * 0.587 + data[i+2] * 0.114) / 255;
-      let r, g, b;
-      if (t < 0.20) {
-        const n = t / 0.20;
-        r = 0; g = Math.round(n * 80); b = Math.round(40 + n * 215);
-      } else if (t < 0.40) {
-        const n = (t - 0.20) / 0.20;
-        r = 0; g = Math.round(80 + n * 175); b = Math.round(255 * (1 - n));
-      } else if (t < 0.60) {
-        const n = (t - 0.40) / 0.20;
-        r = Math.round(n * 255); g = 255; b = 0;
-      } else if (t < 0.80) {
-        const n = (t - 0.60) / 0.20;
-        r = 255; g = Math.round(255 * (1 - n * 0.6)); b = 0;
-      } else {
-        const n = (t - 0.80) / 0.20;
-        r = 255; g = Math.round(255 * (0.4 - n * 0.4)); b = Math.round(n * 255);
-      }
-      data[i] = r; data[i+1] = g; data[i+2] = b;
-    }
-    filterCtx.putImageData(imgData, 0, 0);
-  }
-
-  // 9) Oil Paint — Kuwahara-style local variance minimisation (4-quadrant)
-  function applyOilPaint(w, h) {
-    const radius = Math.max(2, Math.round(2 + (threshold / 100) * 6));
-    const srcData = filterCtx.getImageData(0, 0, w, h).data;
-    const out = new Uint8ClampedArray(srcData.length);
-    const r1 = radius + 1;
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        let bestMeanR = 0, bestMeanG = 0, bestMeanB = 0, bestVar = Infinity;
-        // Evaluate 4 overlapping quadrant windows
-        for (let qy = -1; qy <= 0; qy++) {
-          for (let qx = -1; qx <= 0; qx++) {
-            let sR = 0, sG = 0, sB = 0, sR2 = 0, cnt = 0;
-            for (let dy = 0; dy < r1; dy++) {
-              for (let dx = 0; dx < r1; dx++) {
-                const nx = Math.min(w-1, Math.max(0, x + qx * radius + dx));
-                const ny = Math.min(h-1, Math.max(0, y + qy * radius + dy));
-                const ii = (ny * w + nx) * 4;
-                sR += srcData[ii]; sG += srcData[ii+1]; sB += srcData[ii+2];
-                sR2 += srcData[ii] * srcData[ii];
-                cnt++;
-              }
-            }
-            if (!cnt) continue;
-            const mR = sR / cnt;
-            const variance = sR2 / cnt - mR * mR;
-            if (variance < bestVar) {
-              bestVar = variance;
-              bestMeanR = mR; bestMeanG = sG / cnt; bestMeanB = sB / cnt;
-            }
-          }
-        }
-        const oi = (y * w + x) * 4;
-        out[oi] = bestMeanR; out[oi+1] = bestMeanG; out[oi+2] = bestMeanB; out[oi+3] = srcData[oi+3];
-      }
-    }
-    filterCtx.putImageData(new ImageData(out, w, h), 0, 0);
-  }
-
-  // 10) Depth Fog — centre sharp, edges softly blurred
-  function applyDepthFog(w, h) {
-    const blurPx = Math.round(4 + (threshold / 100) * 18);
-    const origData = filterCtx.getImageData(0, 0, w, h).data;
-    // Create blurred version on temporary canvas
-    const tmpC = document.createElement('canvas');
-    tmpC.width = w; tmpC.height = h;
-    const tmpX = tmpC.getContext('2d');
-    tmpX.filter = `blur(${blurPx}px)`;
-    tmpX.drawImage(filterCanvas, 0, 0);
-    tmpX.filter = 'none';
-    const blurData = tmpX.getImageData(0, 0, w, h).data;
-    const cx = w / 2, cy = h / 2;
-    const maxD = Math.sqrt(cx * cx + cy * cy);
-    const out = new Uint8ClampedArray(origData.length);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const edgeFactor = Math.min(1, (Math.sqrt((x-cx)**2 + (y-cy)**2) / maxD) * 1.5);
+        const center = Math.max(0, Math.min(w - 1, x + drift));
         const i = (y * w + x) * 4;
-        out[i]   = origData[i]   * (1 - edgeFactor) + blurData[i]   * edgeFactor;
-        out[i+1] = origData[i+1] * (1 - edgeFactor) + blurData[i+1] * edgeFactor;
-        out[i+2] = origData[i+2] * (1 - edgeFactor) + blurData[i+2] * edgeFactor;
-        out[i+3] = 255;
+        const red = (y * w + Math.max(0, center - shift)) * 4;
+        const green = (y * w + center) * 4;
+        const blue = (y * w + Math.min(w - 1, center + shift)) * 4;
+        pixels[i] = input[red] * gain + 8;
+        pixels[i + 1] = input[green + 1] * gain + 4;
+        pixels[i + 2] = input[blue + 2] * gain + 9;
+        pixels[i + 3] = input[i + 3];
       }
     }
-    filterCtx.putImageData(new ImageData(out, w, h), 0, 0);
+    filterCtx.putImageData(output, 0, 0);
   }
 
-  // ============================================================
-  // Central filter dispatcher — replaces all scattered if/else chains
-  // ============================================================
-  function applyFilter(name, w, h) {
-    if      (name === 'thermal')   applyThermalPosterize(w, h);
-    else if (name === 'neon')      applyNeonEdges(w, h);
-    else if (name === 'ascii')     applyAsciiMatrix(w, h);
-    else if (name === 'vhs')       applyVhsGlitch(w, h);
-    else if (name === 'pixelate')  applyPixelate(w, h);
-    else if (name === 'halftone')  applyHalftone(w, h);
-    else if (name === 'infrared')  applyInfrared(w, h);
-    else if (name === 'oilpaint')  applyOilPaint(w, h);
-    else if (name === 'depthfog')  applyDepthFog(w, h);
-    else                           applyGrayscaleContrast(w, h);
+  function applyPixelate(w, h) {
+    const cell = 4 + Math.round(threshold * .26);
+    const { data, width, height, image } = sampleFilter(w, h, cell);
+    const steps = 12 - Math.round(threshold * .07);
+    const stepSize = 255 / steps;
+    const tint = hue ? hslToRgb(hue, .72, .62) : null;
+    for (let i = 0; i < data.length; i += 4) {
+      const light = .213 * data[i] + .715 * data[i + 1] + .072 * data[i + 2];
+      for (let channel = 0; channel < 3; channel++) {
+        const color = tint ? light * (.58 + tint[channel] / 430) : data[i + channel];
+        data[i + channel] = Math.round(color / stepSize) * stepSize;
+      }
+    }
+    filterSampleCtx.putImageData(image, 0, 0);
+    filterCtx.clearRect(0, 0, w, h);
+    filterCtx.save();
+    filterCtx.imageSmoothingEnabled = false;
+    filterCtx.drawImage(filterSampleCanvas, 0, 0, w, h);
+    filterCtx.restore();
+  }
+
+  function applyHalftone(w, h) {
+    const spacing = 4 + Math.round(threshold * .18);
+    const { width, height, data } = sampleFilter(w, h, spacing);
+    const cellW = w / width, cellH = h / height;
+    const [r, g, b] = hslToRgb(hue + 4, .87, .61);
+    filterCtx.fillStyle = '#170d18';
+    filterCtx.fillRect(0, 0, w, h);
+    filterCtx.fillStyle = `rgb(${r},${g},${b})`;
+    filterCtx.beginPath();
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const next = Math.min(x + 1, width - 1);
+        const i = (y * width + x) * 4;
+        const light = ((y % 2 ? data[i] + data[(y * width + next) * 4] : data[i] * 2)) / 510;
+        const radius = Math.sqrt(light) * Math.min(cellW, cellH) * .48;
+        if (radius < .4) continue;
+        const cx = (x + (y % 2 ? 1 : .5)) * cellW;
+        const cy = (y + .5) * cellH;
+        filterCtx.moveTo(cx + radius, cy);
+        filterCtx.arc(cx, cy, radius, 0, Math.PI * 2);
+      }
+    }
+    filterCtx.fill();
+  }
+
+  const infraredRamp = [
+    [5, 5, 27], [48, 16, 105], [24, 94, 163],
+    [19, 165, 144], [246, 159, 39], [255, 225, 123], [255, 252, 235]
+  ];
+
+  function applyInfrared(w, h) {
+    const image = filterCtx.getImageData(0, 0, w, h);
+    const data = image.data;
+    const bias = (50 - threshold) / 300;
+    for (let i = 0; i < data.length; i += 4) {
+      const light = data[i] / 255;
+      const heat = light + bias * 4 * light * (1 - light);
+      const position = heat * (infraredRamp.length - 1);
+      const band = Math.min(infraredRamp.length - 2, Math.floor(position));
+      const blend = position - band;
+      const low = infraredRamp[band], high = infraredRamp[band + 1];
+      for (let channel = 0; channel < 3; channel++) data[i + channel] = low[channel] + (high[channel] - low[channel]) * blend;
+    }
+    filterCtx.putImageData(image, 0, 0);
+  }
+
+  let oilSum = new Float64Array(0);
+  let oilSquares = new Float64Array(0);
+  function applyOilPaint(w, h) {
+    const input = filterCtx.getImageData(0, 0, w, h).data;
+    const output = outputPixels(w, h);
+    const pixels = output.data;
+    const stride = w + 1;
+    const size = (w + 1) * (h + 1);
+    if (oilSum.length < size) {
+      oilSum = new Float64Array(size);
+      oilSquares = new Float64Array(size);
+    }
+    oilSum.fill(0, 0, stride);
+    oilSquares.fill(0, 0, stride);
+    for (let y = 1; y <= h; y++) {
+      let sum = 0, squares = 0;
+      oilSum[y * stride] = oilSquares[y * stride] = 0;
+      for (let x = 1; x <= w; x++) {
+        const i = ((y - 1) * w + x - 1) * 4;
+        const light = .213 * input[i] + .715 * input[i + 1] + .072 * input[i + 2];
+        sum += light;
+        squares += light * light;
+        const row = y * stride + x;
+        oilSum[row] = oilSum[row - stride] + sum;
+        oilSquares[row] = oilSquares[row - stride] + squares;
+      }
+    }
+    const radius = 2 + Math.round(threshold * .07);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let variance = Infinity, mean = 0;
+        for (let q = 0; q < 4; q++) {
+          const x0 = q & 1 ? x : Math.max(0, x - radius);
+          const x1 = q & 1 ? Math.min(w, x + radius + 1) : x + 1;
+          const y0 = q & 2 ? y : Math.max(0, y - radius);
+          const y1 = q & 2 ? Math.min(h, y + radius + 1) : y + 1;
+          const count = (x1 - x0) * (y1 - y0);
+          const a = y0 * stride + x0, b = y0 * stride + x1;
+          const c = y1 * stride + x0, d = y1 * stride + x1;
+          const average = (oilSum[d] - oilSum[c] - oilSum[b] + oilSum[a]) / count;
+          const spread = (oilSquares[d] - oilSquares[c] - oilSquares[b] + oilSquares[a]) / count -
+            average * average + 14 / count;
+          if (spread < variance) { variance = spread; mean = average; }
+        }
+        const i = (y * w + x) * 4;
+        const light = .213 * input[i] + .715 * input[i + 1] + .072 * input[i + 2];
+        const pigment = mean + (light - mean) * .22;
+        for (let channel = 0; channel < 3; channel++) pixels[i + channel] = pigment + (input[i + channel] - light) * .72;
+        pixels[i + 3] = input[i + 3];
+      }
+    }
+    filterCtx.putImageData(output, 0, 0);
+  }
+
+  const fogCanvas = document.createElement('canvas');
+  const fogCtx = fogCanvas.getContext('2d');
+  function applyDepthFog(w, h) {
+    if (fogCanvas.width !== w) fogCanvas.width = w;
+    if (fogCanvas.height !== h) fogCanvas.height = h;
+    const strength = threshold / 100;
+    const blur = Math.max(1, Math.min(w, h) * (.012 + strength * .042));
+    fogCtx.clearRect(0, 0, w, h);
+    fogCtx.save();
+    fogCtx.filter = `blur(${blur}px) saturate(.72) brightness(1.12)`;
+    fogCtx.drawImage(filterCanvas, -blur * 2, -blur * 2, w + blur * 4, h + blur * 4);
+    fogCtx.filter = 'none';
+    fogCtx.scale(w / h, 1);
+    const falloff = fogCtx.createRadialGradient(h / 2, h / 2, h * .14, h / 2, h / 2, h * .69);
+    falloff.addColorStop(0, 'transparent');
+    falloff.addColorStop(.48, 'rgba(255,255,255,.26)');
+    falloff.addColorStop(1, `rgba(255,255,255,${.55 + strength * .35})`);
+    fogCtx.globalCompositeOperation = 'destination-in';
+    fogCtx.fillStyle = falloff;
+    fogCtx.fillRect(0, 0, h, h);
+    fogCtx.restore();
+    filterCtx.drawImage(fogCanvas, 0, 0);
+  }
+
+  const frameFilters = {
+    thermal: applyThermalPosterize, neon: applyNeonEdges, grayscale: applyGrayscaleContrast,
+    ascii: applyAsciiMatrix, vhs: applyVhsGlitch, pixelate: applyPixelate, halftone: applyHalftone,
+    infrared: applyInfrared, oilpaint: applyOilPaint, depthfog: applyDepthFog
+  };
+  const colorFilters = new Set(['vhs', 'pixelate', 'oilpaint', 'depthfog']);
+
+  function renderFilter(name, width, height, draw) {
+    const budget = name === 'oilpaint' ? 240000 : 950000;
+    const scale = Math.min(1, Math.sqrt(budget / (width * height)));
+    const w = Math.max(1, Math.round(width * scale));
+    const h = Math.max(1, Math.round(height * scale));
+    if (filterCanvas.width !== w) filterCanvas.width = w;
+    if (filterCanvas.height !== h) filterCanvas.height = h;
+    filterCtx.clearRect(0, 0, w, h);
+    filterCtx.save();
+    filterCtx.filter = `${colorFilters.has(name) ? '' : 'grayscale(1) '}contrast(${contrast}%)`;
+    filterCtx.scale(w / width, h / height);
+    draw(filterCtx);
+    filterCtx.restore();
+    frameFilters[name]?.(w, h);
   }
 
   // ============================================================
@@ -2767,105 +2740,22 @@
     const showReplacedBg = enableCinematicMode && bgFilter !== 'none';
     const activeBgFilter = enableCinematicMode ? bgFilter : fgFilter;
 
-    // 1. Prepare maskCanvas with the eroded, mirrored, and scaled mask
-    const needsSegmentation = bgFilter === 'uploaded' || fgFilter === 'uploaded';
-    if (needsSegmentation && latestSegmentationMask) {
-      maskCanvas.width = canvas.width;
-      maskCanvas.height = canvas.height;
-      maskCtx.clearRect(0, 0, canvas.width, canvas.height);
-      
-      maskCtx.save();
-      if (isMirrored) {
-        maskCtx.translate(canvas.width, 0);
-        maskCtx.scale(-1, 1);
-      }
-      
-      // Draw base mask
-      maskCtx.drawImage(latestSegmentationMask, m.offsetX, m.offsetY, m.drawW, m.drawH);
-      
-      // Erode mask by intersecting with shifted versions (shrinks edges by 3px)
-      maskCtx.globalCompositeOperation = 'destination-in';
-      const d = 3;
-      maskCtx.drawImage(latestSegmentationMask, m.offsetX - d, m.offsetY, m.drawW, m.drawH);
-      maskCtx.drawImage(latestSegmentationMask, m.offsetX + d, m.offsetY, m.drawW, m.drawH);
-      maskCtx.drawImage(latestSegmentationMask, m.offsetX, m.offsetY - d, m.drawW, m.drawH);
-      maskCtx.drawImage(latestSegmentationMask, m.offsetX, m.offsetY + d, m.drawW, m.drawH);
-      
-      maskCtx.restore();
-    }
+    const usePhoto = uploadedImage && (fgFilter === 'uploaded' ||
+      (showReplacedBg && activeBgFilter === 'uploaded'));
+    const photoReady = Boolean(usePhoto && latestSegmentationMask);
+    if (photoReady) preparePhotoSubject(srcImg, m);
 
-    if (showReplacedBg) {
-      if (activeBgFilter === 'uploaded' && uploadedImage) {
-        // 1. Draw static uploaded background image full-screen
-        ctx.drawImage(uploadedImage, 0, 0, canvas.width, canvas.height);
-        
-        // 2. Draw segmented user (real life) on top of the background full-screen
-        if (latestSegmentationMask) {
-          segCanvas.width = canvas.width;
-          segCanvas.height = canvas.height;
-          segCtx.clearRect(0, 0, canvas.width, canvas.height);
-          
-          // Draw the eroded mask with a soft blur filter to feather/soften the edges
-          segCtx.filter = 'blur(2.5px)';
-          segCtx.drawImage(maskCanvas, 0, 0);
-          segCtx.filter = 'none';
-          
-          // Composite the camera frame
-          segCtx.save();
-          if (isMirrored) {
-            segCtx.translate(canvas.width, 0);
-            segCtx.scale(-1, 1);
-          }
-          segCtx.globalCompositeOperation = 'source-in';
-          segCtx.drawImage(srcImg, m.offsetX, m.offsetY, m.drawW, m.drawH);
-          segCtx.restore();
-          
-          // Overlay segmented person on top of the background
-          ctx.drawImage(segCanvas, 0, 0);
-        } else {
-          // Fallback translucent overlay
-          ctx.save();
-          if (isMirrored) {
-            ctx.translate(canvas.width, 0);
-            ctx.scale(-1, 1);
-          }
-          ctx.save();
-          ctx.globalAlpha = 0.35;
-          ctx.drawImage(srcImg, m.offsetX, m.offsetY, m.drawW, m.drawH);
-          ctx.restore();
-          ctx.restore();
-        }
-      } else if (activeBgFilter !== 'none') {
-        // Draw filtered camera feed full-screen as background (person is filtered naturally)
-        cropCanvas.width = canvas.width;
-        cropCanvas.height = canvas.height;
-        cropCtx.save();
-        if (isMirrored) {
-          cropCtx.translate(canvas.width, 0);
-          cropCtx.scale(-1, 1);
-        }
-        cropCtx.drawImage(srcImg, m.offsetX, m.offsetY, m.drawW, m.drawH);
-        cropCtx.restore();
-        
-        filterCanvas.width = canvas.width;
-        filterCanvas.height = canvas.height;
-        filterCtx.clearRect(0, 0, canvas.width, canvas.height);
-        filterCtx.filter = `grayscale(1) contrast(${contrast}%)`;
-        filterCtx.drawImage(cropCanvas, 0, 0);
-        filterCtx.filter = 'none';
-        
-        applyFilter(activeBgFilter, canvas.width, canvas.height);
-        ctx.drawImage(filterCanvas, 0, 0);
-      }
+    if (showReplacedBg && activeBgFilter === 'uploaded' && photoReady) {
+      drawUploadedPhoto();
+    } else if (showReplacedBg && activeBgFilter !== 'uploaded') {
+      renderFilter(activeBgFilter, canvas.width, canvas.height, output => {
+        output.fillStyle = '#08090e';
+        output.fillRect(0, 0, canvas.width, canvas.height);
+        drawCameraImage(output, srcImg, m);
+      });
+      ctx.drawImage(filterCanvas, 0, 0, canvas.width, canvas.height);
     } else {
-      // Normal background: draw mirrored/unmirrored webcam background
-      ctx.save();
-      if (isMirrored) {
-        ctx.translate(canvas.width, 0);
-        ctx.scale(-1, 1);
-      }
-      ctx.drawImage(srcImg, m.offsetX, m.offsetY, m.drawW, m.drawH);
-      ctx.restore();
+      drawCameraImage(ctx, srcImg, m);
     }
 
     const handLandmarks = results.multiHandLandmarks || [];
@@ -2976,10 +2866,10 @@
       const [first, second] = duet;
       const merged = first && second && framesOverlap(first.points, second.points);
       renderFrameEffect(srcImg, m, first, now, span, {
-        tint: merged ? 285 : frozen ? 175 : 0, raw: true, windowImage: frozen
+        tint: merged ? 285 : frozen ? 175 : 0, raw: true, windowImage: frozen, photoReady
       });
       renderFrameEffect(srcImg, m, second, now, span, {
-        tint: merged ? 285 : 175, raw: true, windowImage: frozen
+        tint: merged ? 285 : 175, raw: true, windowImage: frozen, photoReady
       });
     } else if (polygon) {
       const delayed = scene === 'time' ? timeWindowFrame(lockedFrame ? [] : fingertipPoints, now) : null;
@@ -2988,7 +2878,7 @@
         windowImage: frozen || delayed || twins?.image,
         twinsMix: twins?.mix,
         tint: frozen ? 175 : 0,
-        depthHands: scene === 'depth' ? handLandmarks : []
+        depthHands: scene === 'depth' ? handLandmarks : [], photoReady
       });
     } else {
       if (!lockedFrame) timeAngle = null;
@@ -3252,6 +3142,28 @@
     context.restore();
   }
 
+  function preparePhotoSubject(image, metrics) {
+    const { width, height } = canvas;
+    if (segCanvas.width !== width) segCanvas.width = width;
+    if (segCanvas.height !== height) segCanvas.height = height;
+    segCtx.clearRect(0, 0, width, height);
+    segCtx.save();
+    segCtx.filter = `blur(${Math.max(.8, Math.min(width, height) * .0015)}px)`;
+    drawCameraImage(segCtx, latestSegmentationMask, metrics);
+    segCtx.filter = 'none';
+    segCtx.globalCompositeOperation = 'source-in';
+    drawCameraImage(segCtx, image, metrics);
+    segCtx.restore();
+  }
+
+  function drawUploadedPhoto() {
+    const scale = Math.max(canvas.width / uploadedImage.naturalWidth, canvas.height / uploadedImage.naturalHeight);
+    const width = uploadedImage.naturalWidth * scale;
+    const height = uploadedImage.naturalHeight * scale;
+    ctx.drawImage(uploadedImage, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+    ctx.drawImage(segCanvas, 0, 0);
+  }
+
   function drawHandsInFront(image, metrics, hands) {
     const mask = new Path2D();
     for (const hand of hands) {
@@ -3363,7 +3275,7 @@
   }
 
   function renderFrameEffect(srcImg, m, polygon, now, span, options = {}) {
-    const { windowImage, tint = 0, depthHands = [], raw = false, twinsMix } = options;
+    const { windowImage, tint = 0, depthHands = [], raw = false, twinsMix, photoReady } = options;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const p of polygon.points) {
       minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
@@ -3377,20 +3289,17 @@
     const bh = maxY - minY;
     if (bw < 2 || bh < 2) return;
 
-    if (!windowImage && fgFilter !== 'none' && fgFilter !== 'uploaded') {
-      if (filterCanvas.width !== bw) filterCanvas.width = bw;
-      if (filterCanvas.height !== bh) filterCanvas.height = bh;
-      filterCtx.filter = `grayscale(1) contrast(${contrast}%)`;
-      if (raw) {
-        filterCtx.save();
-        filterCtx.translate(-minX, -minY);
-        drawCameraImage(filterCtx, srcImg, m);
-        filterCtx.restore();
-      } else {
-        filterCtx.drawImage(canvas, minX, minY, bw, bh, 0, 0, bw, bh);
-      }
-      filterCtx.filter = 'none';
-      applyFilter(fgFilter, bw, bh);
+    if (!windowImage && frameFilters[fgFilter]) {
+      renderFilter(fgFilter, bw, bh, output => {
+        if (raw) {
+          output.fillStyle = '#08090e';
+          output.fillRect(0, 0, bw, bh);
+          output.translate(-minX, -minY);
+          drawCameraImage(output, srcImg, m);
+        } else {
+          output.drawImage(canvas, minX, minY, bw, bh, 0, 0, bw, bh);
+        }
+      });
     }
 
     ctx.save();
@@ -3403,49 +3312,15 @@
       if (tint) ctx.filter = `hue-rotate(${tint}deg) saturate(1.7) contrast(1.15)`;
       ctx.drawImage(windowImage, 0, 0, canvas.width, canvas.height);
       ctx.filter = 'none';
-    } else if (fgFilter === 'none') {
-      // Draw the normal, unsegmented camera feed inside the hand polygon (the reality window)
-      ctx.save();
-      const isMirrored = (userMirrorOverride !== null) ? userMirrorOverride : (facingMode === 'user');
-      if (isMirrored) {
-        ctx.translate(canvas.width, 0);
-        ctx.scale(-1, 1);
-      }
-      ctx.drawImage(srcImg, m.offsetX, m.offsetY, m.drawW, m.drawH);
-      ctx.restore();
-    } else if (fgFilter === 'uploaded' && uploadedImage) {
-      // Draw the uploaded photo inside the polygon bounds, statically aligned
-      ctx.drawImage(uploadedImage, 0, 0, canvas.width, canvas.height);
-      
-      // Draw the segmented person on top of it inside the polygon bounds
-      if (latestSegmentationMask) {
-        segCanvas.width = canvas.width;
-        segCanvas.height = canvas.height;
-        segCtx.clearRect(0, 0, canvas.width, canvas.height);
-        
-        // Draw the eroded mask with a soft blur filter to feather/soften the edges
-        segCtx.filter = 'blur(2.5px)';
-        segCtx.drawImage(maskCanvas, 0, 0);
-        segCtx.filter = 'none';
-        
-        // Composite the camera frame
-        segCtx.save();
-        if (isMirrored) {
-          segCtx.translate(canvas.width, 0);
-          segCtx.scale(-1, 1);
-        }
-        segCtx.globalCompositeOperation = 'source-in';
-        segCtx.drawImage(srcImg, m.offsetX, m.offsetY, m.drawW, m.drawH);
-        segCtx.restore();
-        
-        ctx.drawImage(segCanvas, 0, 0);
-      }
+    } else if (fgFilter === 'uploaded' && photoReady) {
+      drawUploadedPhoto();
+    } else if (!frameFilters[fgFilter]) {
+      drawCameraImage(ctx, srcImg, m);
     } else {
-      // Draw standard filter inside the polygon
       if (tint) ctx.filter = `hue-rotate(${tint}deg) saturate(1.5)`;
-      ctx.drawImage(filterCanvas, minX, minY);
+      ctx.drawImage(filterCanvas, minX, minY, bw, bh);
       ctx.filter = 'none';
-      if (motionEffect.value === 'split') drawColorSplit(minX, minY, span);
+      if (motionEffect.value === 'split') drawColorSplit(minX, minY, bw, bh, span);
     }
     if (depthHands.length) drawHandsInFront(srcImg, m, depthHands);
     ctx.restore();
@@ -3502,15 +3377,15 @@
     ctx.closePath();
   }
 
-  function drawColorSplit(x, y, span) {
+  function drawColorSplit(x, y, width, height, span) {
     const offset = Math.max(3, span * 0.017);
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
     ctx.globalAlpha = 0.55;
     ctx.filter = 'hue-rotate(175deg) saturate(1.8)';
-    ctx.drawImage(filterCanvas, x - offset, y);
+    ctx.drawImage(filterCanvas, x - offset, y, width, height);
     ctx.filter = 'saturate(1.8)';
-    ctx.drawImage(filterCanvas, x + offset, y);
+    ctx.drawImage(filterCanvas, x + offset, y, width, height);
     ctx.restore();
   }
 
